@@ -12,10 +12,10 @@ import {
   subMonths,
 } from 'date-fns';
 import { es } from 'date-fns/locale';
-import * as XLSX from 'xlsx';
 import { Plus, Save, Download, Trash2, ShieldCheck, Fingerprint, Phone, User as UserIcon } from 'lucide-react';
 import { Alumno, Asistencia, Inscripcion, Plan } from '@/types/database';
 import { ConfirmDialog, NameDialog } from './ActionDialogs';
+import { descargarAsistenciaExcel, AlumnoReporte, AsistenciaReporte } from '@/lib/reportesExcel';
 
 const DIAS_CLASE = {
   TODOS: 'Todos',
@@ -55,6 +55,7 @@ export default function AsistenciaTab() {
   const [showAddModal, setShowAddModal] = useState(false);
   const [newAlumno, setNewAlumno] = useState({ nombre: '', apellido: '', email: '', tipo_documento: '', numero_documento: '', telefono: '' });
   const [isSaving, setIsSaving] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
   const [alumnoModal, setAlumnoModal] = useState<AlumnoConInscripcion | null>(null);
   const [alumnoEliminar, setAlumnoEliminar] = useState<AlumnoConInscripcion | null>(null);
   const [alumnoRenombrar, setAlumnoRenombrar] = useState<AlumnoConInscripcion | null>(null);
@@ -191,29 +192,33 @@ export default function AsistenciaTab() {
     fetchData();
   };
 
-  const exportToExcel = () => {
-    const data = alumnos.map(a => {
-      const row: Record<string, string | number> = {
-        'Nº Alumno': a.numero_alumno,
-        'Nombre': a.nombre || '',
-        'Apellido': a.apellido || '',
-        'Email': a.email || '',
-        'Tipo Doc': a.tipo_documento || '',
-        'Num Doc': a.numero_documento || '',
-        'Teléfono': a.telefono || ''
-      };
-      fechasMes.forEach(f => {
-        const fechaStr = format(f, 'yyyy-MM-dd');
-        const asis = asistencia.find(asis => asis.alumno_id === a.id && asis.fecha === fechaStr);
-        row[format(f, 'dd/MMM', { locale: es })] = asis?.presente ? '✓' : '';
-      });
-      return row;
-    });
+  const exportToExcel = async () => {
+    setIsExporting(true);
+    try {
+      const inicioMes = format(startOfMonth(mes), 'yyyy-MM-dd');
+      const finMes = format(endOfMonth(mes), 'yyyy-MM-dd');
+      const [alumnosRes, asistenciaRes, qrRes, planesRes] = await Promise.all([
+        supabase.from('alumnos').select('*').order('numero_alumno'),
+        supabase.from('asistencia').select('*').gte('fecha', inicioMes).lte('fecha', finMes),
+        supabase.from('asistencia_qr').select('id, alumno_id, fecha, dia_clase, created_at').gte('fecha', inicioMes).lte('fecha', finMes),
+        supabase.from('planes').select('*'),
+      ]);
+      const error = alumnosRes.error || asistenciaRes.error || qrRes.error || planesRes.error;
+      if (error) throw error;
 
-    const ws = XLSX.utils.json_to_sheet(data);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Asistencia');
-    XLSX.writeFile(wb, `Planilla_Travesia_${format(mes, 'MMMM_yyyy', { locale: es })}.xlsx`);
+      descargarAsistenciaExcel({
+        alumnos: (alumnosRes.data || []) as AlumnoReporte[],
+        asistencia: (asistenciaRes.data || []) as AsistenciaReporte[],
+        registrosQR: qrRes.data || [],
+        fechas: fechasMes,
+        planes: (planesRes.data || []) as Plan[],
+        nombreArchivo: `Travesia_Asistencia_${format(mes, 'MMMM_yyyy', { locale: es })}.xlsx`,
+      });
+    } catch {
+      alert('No pudimos descargar la planilla. Revisa tu conexión e inténtalo de nuevo.');
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   if (loading) return <div>Cargando planilla...</div>;
@@ -248,8 +253,12 @@ export default function AsistenciaTab() {
             <button onClick={() => setShowAddModal(true)} className="btn-tape px-4 py-2 text-xs flex items-center gap-2">
               <Plus size={14} /> ALUMNO
             </button>
-            <button onClick={exportToExcel} className="bg-white text-black px-4 py-2 text-xs font-bold hover:bg-neon-green transition-colors flex items-center gap-2">
-              <Download size={14} /> EXCEL
+            <button
+              onClick={exportToExcel}
+              disabled={isExporting}
+              className="bg-white text-black px-4 py-2 text-xs font-bold hover:bg-neon-green transition-colors flex items-center gap-2 disabled:opacity-50"
+            >
+              <Download size={14} /> {isExporting ? 'GENERANDO...' : 'EXCEL COMPLETO'}
             </button>
             <button
               onClick={handleSave}
