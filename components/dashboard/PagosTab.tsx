@@ -2,10 +2,10 @@
 
 import React, { useState, useEffect, useCallback } from 'react';
 import { createClient } from '@/lib/supabase/client';
-import * as XLSX from 'xlsx';
 import { Save, Download, Search, Eye, CheckCircle, XCircle, X, DollarSign, Users, AlertTriangle, FileText, ShieldCheck, Fingerprint, Phone } from 'lucide-react';
 import { Alumno, Inscripcion, Plan } from '@/types/database';
 import { savePagosChanges, updateInscripcionEstado, verifyComprobante } from '@/app/auth/actions/admin';
+import { descargarPagosExcel, AlumnoReporte, InscripcionReporte } from '@/lib/reportesExcel';
 
 const MESES = [
   'enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio',
@@ -27,6 +27,7 @@ export default function PagosTab() {
   const [selectedComprobante, setSelectedComprobante] = useState<Inscripcion | null>(null);
 
   const [isSaving, setIsSaving] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
   const supabase = createClient();
 
   const fetchData = useCallback(async () => {
@@ -136,29 +137,32 @@ export default function PagosTab() {
     return matchesEstado && matchesSearch;
   });
 
-  const exportExcel = () => {
-    const data = filteredAlumnos.map(a => {
-      const insc = inscripciones.find(i => i.alumno_id === a.id);
-      const { label, saldo } = getCalculatedState(insc);
-      return {
-        'Nº': a.numero_alumno,
-        'Alumno': a.nombre_completo,
-        'Email': a.email,
-        'Identidad': `${a.tipo_documento || ''} ${a.numero_documento || ''}`,
-        'Celular': a.telefono || '',
-        'Plan': insc?.plan?.nombre || 'N/A',
-        'Total a Pagar': insc?.plan?.precio || 0,
-        'Total Pagado': insc?.total_pagado || 0,
-        'Saldo': saldo,
-        'Estado': label,
-        'Comprobante URL': insc?.comprobante_url || '',
-        'Obs': insc?.observaciones || ''
-      };
-    });
-    const ws = XLSX.utils.json_to_sheet(data);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Pagos');
-    XLSX.writeFile(wb, `Reporte_Pagos_${filtroMes}_${filtroAnio}.xlsx`);
+  const exportExcel = async () => {
+    setIsExporting(true);
+    try {
+      // Se vuelven a leer las tablas para no incluir cambios locales sin guardar.
+      const [alumnosRes, planesRes, inscRes, pagosRes] = await Promise.all([
+        supabase.from('alumnos').select('*').order('numero_alumno'),
+        supabase.from('planes').select('*').order('precio', { ascending: true }),
+        supabase.from('inscripciones').select('*, plan:planes(*)').eq('mes', filtroMes).eq('anio', filtroAnio),
+        supabase.from('pagos').select('id, alumno_id, mes, anio, clases_tomadas, valor_por_clase, abonos, observaciones, created_at, updated_at').eq('mes', filtroMes).eq('anio', filtroAnio),
+      ]);
+      const error = alumnosRes.error || planesRes.error || inscRes.error || pagosRes.error;
+      if (error) throw error;
+
+      descargarPagosExcel({
+        alumnos: (alumnosRes.data || []) as AlumnoReporte[],
+        inscripciones: (inscRes.data || []) as InscripcionReporte[],
+        planes: (planesRes.data || []) as Plan[],
+        pagos: pagosRes.data || [],
+        mes: filtroMes,
+        anio: filtroAnio,
+      });
+    } catch {
+      alert('No pudimos descargar la planilla de pagos. Revisa tu conexión e inténtalo de nuevo.');
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   const stats = {
@@ -263,8 +267,12 @@ export default function PagosTab() {
         </div>
 
         <div className="flex gap-2 w-full lg:w-auto">
-           <button onClick={exportExcel} className="flex-1 lg:flex-none bg-white text-black px-6 py-3 text-xs font-bold hover:bg-neon-green transition-colors flex items-center justify-center gap-2">
-              <Download size={14} /> EXCEL
+           <button
+             onClick={exportExcel}
+             disabled={isExporting}
+             className="flex-1 lg:flex-none bg-white text-black px-6 py-3 text-xs font-bold hover:bg-neon-green transition-colors flex items-center justify-center gap-2 disabled:opacity-50"
+           >
+              <Download size={14} /> {isExporting ? 'GENERANDO...' : 'EXCEL COMPLETO'}
            </button>
            <button onClick={handleSave} disabled={isSaving || loading} className="flex-1 lg:flex-none bg-neon-green text-black px-6 py-3 text-xs font-bold hover:brightness-110 flex items-center justify-center gap-2 disabled:opacity-50">
               <Save size={14} /> {isSaving ? 'GUARDANDO...' : 'GUARDAR CAMBIOS'}
