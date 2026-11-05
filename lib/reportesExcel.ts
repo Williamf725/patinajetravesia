@@ -11,6 +11,7 @@ export type AlumnoReporte = Alumno & {
   comprobante_inscripcion_pendiente?: boolean | null;
   tipo_pago_inscripcion?: string | null;
   plan_inscripcion_id?: string | null;
+  nfc_uid?: string | null;
 };
 
 export type AsistenciaReporte = Asistencia & {
@@ -106,35 +107,50 @@ function crearHoja(
   return hoja;
 }
 
+const partesNacimiento = (valor: string | null | undefined) => {
+  const partes = valor?.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  return {
+    dia: partes?.[3] || '',
+    mes: partes?.[2] || '',
+    anio: partes?.[1] || '',
+  };
+};
+
 function filasAlumnos(alumnos: AlumnoReporte[], planes: Plan[]) {
   return alumnos.map(a => {
     const planInscripcion = planes.find(p => p.id === a.plan_inscripcion_id);
+    const nacimiento = partesNacimiento(a.fecha_nacimiento);
     return [
-      a.numero_alumno, texto(a.nombre), texto(a.apellido), a.nombre_completo,
+      a.id, a.numero_alumno, texto(a.nombre), texto(a.apellido), a.nombre_completo,
       texto(a.email), TIPOS_DOCUMENTO[texto(a.tipo_documento)] || texto(a.tipo_documento),
       texto(a.numero_documento), texto(a.telefono), fecha(a.fecha_nacimiento),
+      nacimiento.dia, nacimiento.mes, nacimiento.anio,
       siNo(a.perfil_completo), siNo(a.activo), fecha(a.created_at),
-      planInscripcion?.nombre || '', siNo(a.inscripcion_pagada), fecha(a.fecha_pago_inscripcion),
+      planInscripcion?.nombre || '', texto(a.plan_inscripcion_id),
+      siNo(a.inscripcion_pagada), fecha(a.fecha_pago_inscripcion),
       fecha(a.fecha_vencimiento_seguro), texto(a.tipo_pago_inscripcion),
       siNo(a.comprobante_inscripcion_pendiente), texto(a.comprobante_inscripcion_url),
+      texto(a.nfc_uid),
     ];
   });
 }
 
 const ENCABEZADOS_ALUMNOS = [
-  'Nº alumno', 'Nombre', 'Apellido', 'Nombre completo', 'Correo',
-  'Tipo de documento', 'Número de documento', 'Teléfono', 'Fecha de nacimiento',
-  'Perfil completo', 'Activo', 'Fecha de registro', 'Plan de inscripción',
+  'ID interno', 'Nº alumno', 'Nombre', 'Apellido', 'Nombre completo', 'Correo',
+  'Tipo de documento', 'Número de documento', 'Teléfono', 'Fecha de nacimiento (día/mes/año)',
+  'Día nacimiento', 'Mes nacimiento', 'Año nacimiento',
+  'Perfil completo', 'Activo', 'Fecha de registro', 'Plan de inscripción', 'ID plan de inscripción',
   'Inscripción pagada', 'Fecha pago inscripción', 'Vencimiento del seguro',
-  'Tipo pago inscripción', 'Comprobante pendiente', 'URL comprobante inscripción',
+  'Tipo pago inscripción', 'Comprobante pendiente', 'URL comprobante inscripción', 'UID NFC',
 ];
 
 function agregarHojaAlumnos(libro: XLSX.WorkBook, alumnos: AlumnoReporte[], planes: Plan[]) {
   const hoja = crearHoja(ENCABEZADOS_ALUMNOS, filasAlumnos(alumnos, planes), [], {
-    'Nombre completo': 32, 'Correo': 30, 'Número de documento': 22,
-    'URL comprobante inscripción': 42,
+    'ID interno': 38, 'Nombre completo': 32, 'Correo': 30, 'Número de documento': 22,
+    'Fecha de nacimiento (día/mes/año)': 32, 'ID plan de inscripción': 38,
+    'URL comprobante inscripción': 42, 'UID NFC': 24,
   });
-  XLSX.utils.book_append_sheet(libro, hoja, 'Datos alumnos');
+  XLSX.utils.book_append_sheet(libro, hoja, 'Información alumnos');
 }
 
 export function descargarAsistenciaExcel({
@@ -153,6 +169,7 @@ export function descargarAsistenciaExcel({
   nombreArchivo: string;
 }) {
   const libro = XLSX.utils.book_new();
+  agregarHojaAlumnos(libro, alumnos, planes);
   const alumnosPorId = new Map(alumnos.map(a => [a.id, a]));
   const encabezadosFechas = fechas.map(f => format(f, 'EEE dd/MM/yyyy', { locale: es }).toUpperCase());
 
@@ -223,7 +240,6 @@ export function descargarAsistenciaExcel({
     ['Fecha', 'Día', 'Registros QR', 'Asistencias confirmadas', 'Pendientes', 'Estado de la clase'], resumen,
   ), 'Resumen diario');
 
-  agregarHojaAlumnos(libro, alumnos, planes);
   XLSX.writeFile(libro, nombreArchivo);
 }
 
@@ -243,6 +259,7 @@ export function descargarPagosExcel({
   anio: number;
 }) {
   const libro = XLSX.utils.book_new();
+  agregarHojaAlumnos(libro, alumnos, planes);
   const alumnosPorId = new Map(alumnos.map(a => [a.id, a]));
 
   const filasPagos = alumnos.map(a => {
@@ -287,6 +304,5 @@ export function descargarPagosExcel({
     { 'Nombre completo': 32, 'Observaciones': 40 },
   ), 'Detalle abonos');
 
-  agregarHojaAlumnos(libro, alumnos, planes);
   XLSX.writeFile(libro, `Travesia_Pagos_${mes}_${anio}.xlsx`);
 }
