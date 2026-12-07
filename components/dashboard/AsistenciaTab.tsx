@@ -12,10 +12,13 @@ import {
   subMonths,
 } from 'date-fns';
 import { es } from 'date-fns/locale';
-import { Plus, Save, Download, Trash2, ShieldCheck, Fingerprint, Phone, User as UserIcon } from 'lucide-react';
+import { Plus, Save, Download, Trash2, ShieldCheck, Fingerprint, Phone, User as UserIcon, X } from 'lucide-react';
+import { toast } from 'sonner';
 import { Alumno, Asistencia, Inscripcion, Plan } from '@/types/database';
 import { ConfirmDialog, NameDialog } from './ActionDialogs';
 import { descargarAsistenciaExcel, AlumnoReporte, AsistenciaReporte } from '@/lib/reportesExcel';
+import { eliminarAlumnos } from '@/app/auth/actions/alumnos';
+import InactivosSugerencia, { AlumnoInactivo } from './InactivosSugerencia';
 
 const DIAS_CLASE = {
   TODOS: 'Todos',
@@ -57,12 +60,51 @@ export default function AsistenciaTab() {
   const [isSaving, setIsSaving] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [alumnoModal, setAlumnoModal] = useState<AlumnoConInscripcion | null>(null);
-  const [alumnoEliminar, setAlumnoEliminar] = useState<AlumnoConInscripcion | null>(null);
+  const [eliminarPendiente, setEliminarPendiente] = useState<{ ids: string[]; nombres: string[] } | null>(null);
+  const [seleccion, setSeleccion] = useState<Set<string>>(new Set());
+  const [inactivos, setInactivos] = useState<AlumnoInactivo[]>([]);
   const [alumnoRenombrar, setAlumnoRenombrar] = useState<AlumnoConInscripcion | null>(null);
   const [nombreEditado, setNombreEditado] = useState('');
   const [isDeleting, setIsDeleting] = useState(false);
 
   const supabase = createClient();
+
+  // Alumnos con más de 1 mes de antigüedad y sin ninguna asistencia (planilla o QR) en el último mes.
+  const cargarInactivos = useCallback(async (lista: AlumnoConInscripcion[]) => {
+    const corte = format(subMonths(new Date(), 1), 'yyyy-MM-dd');
+    const [{ data: recientes, error: e1 }, { data: recientesQR, error: e2 }] = await Promise.all([
+      supabase.from('asistencia').select('alumno_id').eq('presente', true).gte('fecha', corte),
+      supabase.from('asistencia_qr').select('alumno_id').gte('fecha', corte),
+    ]);
+    if (e1 || e2) return setInactivos([]);
+
+    const activos = new Set([...(recientes || []), ...(recientesQR || [])].map(r => r.alumno_id));
+    const candidatos = lista.filter(a =>
+      !activos.has(a.id) && (!a.created_at || a.created_at.slice(0, 10) < corte)
+    );
+    if (candidatos.length === 0) return setInactivos([]);
+
+    const { data: historial } = await supabase
+      .from('asistencia')
+      .select('alumno_id, fecha')
+      .eq('presente', true)
+      .in('alumno_id', candidatos.map(a => a.id))
+      .order('fecha', { ascending: false });
+
+    const ultima = new Map<string, string>();
+    for (const h of historial || []) if (!ultima.has(h.alumno_id)) ultima.set(h.alumno_id, h.fecha);
+
+    setInactivos(
+      candidatos
+        .map(a => ({
+          id: a.id,
+          numero_alumno: a.numero_alumno,
+          nombre_completo: a.nombre_completo,
+          ultimaAsistencia: ultima.get(a.id) || null,
+        }))
+        .sort((a, b) => (a.ultimaAsistencia || '').localeCompare(b.ultimaAsistencia || ''))
+    );
+  }, [supabase]);
 
   const fetchData = useCallback(async () => {
     setLoading(true);
@@ -84,11 +126,14 @@ export default function AsistenciaTab() {
         .lte('fecha', finMes),
     ]);
 
-    setAlumnos((alumnosData as AlumnoConInscripcion[]) || []);
+    const lista = (alumnosData as AlumnoConInscripcion[]) || [];
+    setAlumnos(lista);
+    setSeleccion(prev => new Set([...prev].filter(id => lista.some(a => a.id === id))));
+    cargarInactivos(lista);
     setAsistencia((asistenciaData as Asistencia[]) || []);
     setRegistrosQR((registrosQRData as RegistroQR[]) || []);
     setLoading(false);
-  }, [mes, supabase]);
+  }, [mes, supabase, cargarInactivos]);
 
   useEffect(() => {
     fetchData();
@@ -177,19 +222,38 @@ export default function AsistenciaTab() {
     }
   };
 
-  const handleDeleteAlumno = async () => {
-    if (!alumnoEliminar) return;
+  const pedirEliminar = (ids: string[]) => {
+    if (ids.length === 0) return;
+    const nombres = ids.map(id => alumnos.find(a => a.id === id)?.nombre_completo || '').filter(Boolean);
+    setEliminarPendiente({ ids, nombres });
+  };
+
+  const toggleSeleccion = (id: string) => {
+    setSeleccion(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  };
+
+  const todosSeleccionados = alumnos.length > 0 && seleccion.size === alumnos.length;
+
+  const handleDeleteAlumnos = async () => {
+    if (!eliminarPendiente) return;
     setIsDeleting(true);
-    const { error } = await supabase.from('alumnos').delete().eq('id', alumnoEliminar.id);
-    setIsDeleting(false);
-
-    if (error) {
-      alert('Error al eliminar: ' + error.message);
-      return;
+    try {
+      const { eliminados } = await eliminarAlumnos(eliminarPendiente.ids);
+      toast.success(eliminados === 1 ? 'Alumno eliminado' : `${eliminados} alumnos eliminados`);
+      const borrados = new Set(eliminarPendiente.ids);
+      setAsistencia(prev => prev.filter(a => !borrados.has(a.alumno_id)));
+      setSeleccion(new Set());
+      setEliminarPendiente(null);
+      fetchData();
+    } catch (error) {
+      toast.error('No se pudo eliminar: ' + (error instanceof Error ? error.message : 'error desconocido'));
+    } finally {
+      setIsDeleting(false);
     }
-
-    setAlumnoEliminar(null);
-    fetchData();
   };
 
   const exportToExcel = async () => {
@@ -237,7 +301,10 @@ export default function AsistenciaTab() {
            <button onClick={() => setMes(addMonths(mes, 1))} className="p-2 hover:bg-white/10 rounded">▶</button>
         </div>
 
-        <div className="flex items-center gap-4">
+        <div className="flex flex-wrap items-center gap-4">
+          <div className="self-end">
+            <InactivosSugerencia inactivos={inactivos} onEliminar={pedirEliminar} busy={isDeleting} />
+          </div>
           <div className="flex flex-col gap-1">
              <label className="font-mono text-[10px] text-white/40 uppercase">Filtrar Día</label>
              <select
@@ -279,7 +346,16 @@ export default function AsistenciaTab() {
               <th className="p-3 text-left border-r border-white/20 w-12 sticky left-0 bg-black z-30">#</th>
               <th className="p-3 text-left border-r border-white/20 min-w-[200px] sticky left-12 bg-black z-30">ESTUDIANTE / IDENTIDAD</th>
               <th className="p-3 text-center border-r border-white/20 w-16">PERFIL</th>
-              <th className="p-3 text-center border-r border-white/20 w-12">ELIM</th>
+              <th className="p-3 text-center border-r border-white/20 w-16">
+                <input
+                  type="checkbox"
+                  checked={todosSeleccionados}
+                  onChange={() => setSeleccion(todosSeleccionados ? new Set() : new Set(alumnos.map(a => a.id)))}
+                  className="h-3.5 w-3.5 cursor-pointer accent-[#b8d300]"
+                  aria-label="Seleccionar todos los alumnos"
+                  title="Seleccionar todos"
+                />
+              </th>
               {fechasMes.map((fecha, i) => {
                 const fechaStr = format(fecha, 'yyyy-MM-dd');
                 const totalQR = registrosQR.filter(registro => registro.fecha === fechaStr).length;
@@ -305,7 +381,7 @@ export default function AsistenciaTab() {
           </thead>
           <tbody>
             {alumnos.map((alumno) => (
-              <tr key={alumno.id} className="border-b border-white/10 hover:bg-white/5 transition-colors">
+              <tr key={alumno.id} className={`border-b border-white/10 transition-colors ${seleccion.has(alumno.id) ? 'bg-hot-pink/10' : 'hover:bg-white/5'}`}>
                 <td className="p-3 border-r border-white/20 sticky left-0 bg-[#1a1a1a] z-10 text-neon-green font-bold">
                     {alumno.numero_alumno}
                 </td>
@@ -339,13 +415,23 @@ export default function AsistenciaTab() {
                     {alumno.perfil_completo ? '✅' : '⚠️'}
                 </td>
                 <td className="p-3 border-r border-white/20 text-center">
-                  <button
-                    onClick={() => setAlumnoEliminar(alumno)}
-                    className="text-white/20 hover:text-hot-pink transition-colors"
-                    aria-label={`Eliminar a ${alumno.nombre_completo}`}
-                  >
-                    <Trash2 size={14} />
-                  </button>
+                  <div className="flex items-center justify-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={seleccion.has(alumno.id)}
+                      onChange={() => toggleSeleccion(alumno.id)}
+                      className="h-3.5 w-3.5 cursor-pointer accent-[#b8d300]"
+                      aria-label={`Seleccionar a ${alumno.nombre_completo}`}
+                    />
+                    <button
+                      onClick={() => pedirEliminar([alumno.id])}
+                      className="text-white/20 hover:text-hot-pink transition-colors"
+                      aria-label={`Eliminar a ${alumno.nombre_completo}`}
+                      title="Eliminar"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
                 </td>
                 {fechasMes.map((fecha, i) => {
                   const fechaStr = format(fecha, 'yyyy-MM-dd');
@@ -451,12 +537,39 @@ export default function AsistenciaTab() {
       )}
 
       {/* Add Alumno Modal */}
-      {alumnoEliminar && (
+      {seleccion.size > 0 && (
+        <div className="fixed bottom-6 left-1/2 z-[150] flex -translate-x-1/2 items-center gap-3 border-2 border-white bg-[#131313] py-2 pl-4 pr-2 font-mono text-xs shadow-brutal">
+          <span className="text-white/70">
+            {seleccion.size} seleccionado{seleccion.size === 1 ? '' : 's'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setSeleccion(new Set())}
+            className="flex items-center gap-1 px-2 py-1 text-white/50 hover:text-white"
+          >
+            <X size={12} /> Quitar
+          </button>
+          <button
+            type="button"
+            onClick={() => pedirEliminar(Array.from(seleccion))}
+            className="flex items-center gap-1.5 bg-hot-pink px-3 py-1.5 font-bold text-black hover:brightness-110"
+          >
+            <Trash2 size={12} /> ELIMINAR
+          </button>
+        </div>
+      )}
+
+      {eliminarPendiente && (
         <ConfirmDialog
-          title="Eliminar alumno"
-          description={`¿Estás seguro de que deseas eliminar a ${alumnoEliminar.nombre_completo}? Esta acción no se puede deshacer.`}
-          onCancel={() => setAlumnoEliminar(null)}
-          onConfirm={handleDeleteAlumno}
+          title={eliminarPendiente.ids.length === 1 ? 'Eliminar alumno' : `Eliminar ${eliminarPendiente.ids.length} alumnos`}
+          description={
+            (eliminarPendiente.ids.length === 1
+              ? `Se eliminará a ${eliminarPendiente.nombres[0] || 'este alumno'}`
+              : `Se eliminará a ${eliminarPendiente.nombres.slice(0, 3).join(', ')}${eliminarPendiente.nombres.length > 3 ? ` y ${eliminarPendiente.nombres.length - 3} más` : ''}`)
+            + ' junto con su cuenta, asistencias, pagos, inscripciones y comprobantes. Esta acción no se puede deshacer.'
+          }
+          onCancel={() => setEliminarPendiente(null)}
+          onConfirm={handleDeleteAlumnos}
           busy={isDeleting}
         />
       )}
